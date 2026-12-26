@@ -3,6 +3,9 @@
  * render templates.
  *
  * Revision Date: Jun. 28, 2006.
+ *
+ * Modified: separate output folder and (optional) file name boxes.
+ * When the file name is empty, region renders use the region names.
  **/
 using System;
 using System.IO;
@@ -20,7 +23,8 @@ public class EntryPoint {
     // set this to true if you want to allow files to be overwritten
     bool OverwriteExistingFiles = false;
 
-    String defaultBasePath = "Untitled_";
+    String defaultOutputFolder = "";
+    String projectName = "Untitled";
     const int QUICKTIME_MAX_FILE_NAME_LENGTH = 55;
 
     ScriptPortal.Vegas.Vegas myVegas = null;
@@ -41,22 +45,18 @@ public class EntryPoint {
         String projectPath = myVegas.Project.FilePath;
         if (String.IsNullOrEmpty(projectPath))
         {
-            String dir = System.Environment.GetFolderPath(System.Environment.SpecialFolder.MyDocuments);
-            defaultBasePath = Path.Combine(dir, defaultBasePath);
+            defaultOutputFolder = System.Environment.GetFolderPath(System.Environment.SpecialFolder.MyDocuments);
         }
         else
         {
-            String dir = Path.GetDirectoryName(projectPath);
-            String fileName = Path.GetFileNameWithoutExtension(projectPath);
-            defaultBasePath = Path.Combine(dir, fileName + "_");
+            defaultOutputFolder = Path.GetDirectoryName(projectPath);
+            projectName = Path.GetFileNameWithoutExtension(projectPath);
         }
 
         DialogResult result = ShowBatchRenderDialog();
         myVegas.UpdateUI();
         if (DialogResult.OK == result)
         {
-            // inform the user of some special failure cases
-            String outputFilePath = FileNameBox.Text;
             RenderMode renderMode = RenderMode.Project;
             if (RenderRegionsButton.Checked)
             {
@@ -66,14 +66,36 @@ public class EntryPoint {
             {
                 renderMode = RenderMode.Selection;
             }
-            DoBatchRender(SelectedTemplates, outputFilePath, renderMode);
+            DoBatchRender(SelectedTemplates, GetOutputFolder(), FileNameBox.Text.Trim(), renderMode);
         }
     }
 
-    void DoBatchRender(ArrayList selectedTemplates, String basePath, RenderMode renderMode)
+    // Tolerates surrounding spaces and quotes (e.g. from "Copy as path")
+    String GetOutputFolder()
     {
-        String outputDirectory = Path.GetDirectoryName(basePath);
-        String baseFileName = Path.GetFileName(basePath);
+        return OutputFolderBox.Text.Trim().Trim('"').Trim();
+    }
+
+    // Adds _2, _3, ... if this batch already contains the same output file
+    String MakeUniquePath(String folder, String name, String extension, Dictionary<String, bool> usedPaths)
+    {
+        String path = Path.Combine(folder, name + extension);
+        int suffix = 2;
+        while (usedPaths.ContainsKey(path))
+        {
+            path = Path.Combine(folder, name + "_" + suffix + extension);
+            suffix++;
+        }
+        usedPaths.Add(path, true);
+        return path;
+    }
+
+    void DoBatchRender(ArrayList selectedTemplates, String outputDirectory, String customName, RenderMode renderMode)
+    {
+        bool hasCustomName = !String.IsNullOrEmpty(customName);
+
+        // used for project/selection renders
+        String baseFileName = (hasCustomName ? customName : projectName) + "_";
 
         // make sure templates are selected
         if ((null == selectedTemplates) || (0 == selectedTemplates.Count))
@@ -84,6 +106,7 @@ public class EntryPoint {
             throw new ApplicationException("The output directory does not exist.");
 
         List<RenderArgs> renders = new List<RenderArgs>();
+        Dictionary<String, bool> usedPaths = new Dictionary<String, bool>(StringComparer.OrdinalIgnoreCase);
 
         // enumerate through each selected render template
         foreach (RenderItem renderItem in selectedTemplates)
@@ -121,14 +144,22 @@ public class EntryPoint {
                                            FixFileName(tempstr2));
                 }
             }
+
             if (RenderMode.Regions == renderMode) {
-                int regionIndex = 0;
+                int regionIndex = 1;
                 foreach (ScriptPortal.Vegas.Region region in myVegas.Project.Regions) {
-                    String regionFilename = Path.Combine(outputDirectory,
-						             FixFileName(region.Label) +
-								     renderItem.Extension);
+                    // unlabeled regions become "Region 01", "Region 02", ...
+                    String regionName = (null == region.Label) ? "" : region.Label.Trim();
+                    if (0 == regionName.Length)
+                        regionName = String.Format("Region {0:00}", regionIndex);
+                    if (hasCustomName)
+                        regionName = customName + "_" + regionName;
+
                     RenderArgs args = new RenderArgs();
-                    args.OutputFile = regionFilename;
+                    args.OutputFile = MakeUniquePath(outputDirectory,
+                                                     FixFileName(regionName),
+                                                     renderItem.Extension,
+                                                     usedPaths);
                     args.RenderTemplate = renderItem.Template;
                     args.Start = region.Position;
                     args.Length = region.Length;
@@ -168,16 +199,24 @@ public class EntryPoint {
         }
         
         // perform all renders.  The Render method returns a member of the RenderStatus enumeration.  If it is
-        // anything other than OK, exit the loop.
+        // Canceled exits the loop; failures are collected and reported after all renders were attempted.
+        List<String> failures = new List<String>();
         foreach (RenderArgs args in renders) {
-            if (RenderStatus.Canceled == DoRender(args)) {
+            if (RenderStatus.Canceled == DoRender(args, failures)) {
                 break;
             }
         }
 
+        if (failures.Count > 0)
+        {
+            throw new ApplicationException(String.Format("{0} of {1} render(s) failed:\n{2}",
+                                                         failures.Count,
+                                                         renders.Count,
+                                                         String.Join("\n", failures.ToArray())));
+        }
     }
 
-    RenderStatus DoRender(RenderArgs args)
+    RenderStatus DoRender(RenderArgs args, List<String> failures)
     {
         RenderStatus status = myVegas.Render(args);
         switch (status)
@@ -187,12 +226,10 @@ public class EntryPoint {
                 break;
             case RenderStatus.Failed:
             default:
-                StringBuilder msg = new StringBuilder("Render failed:\n");
-                msg.Append("\n    file name: ");
-                msg.Append(args.OutputFile);
-                msg.Append("\n    Template: ");
-                msg.Append(args.RenderTemplate.Name);
-                throw new ApplicationException(msg.ToString());
+                failures.Add(String.Format("\n    file name: {0}\n    Template: {1}",
+                                           args.OutputFile,
+                                           args.RenderTemplate.Name));
+                break;
         }
         return status;
     }
@@ -234,6 +271,7 @@ public class EntryPoint {
 
     
     Button BrowseButton;
+    TextBox OutputFolderBox;
     TextBox FileNameBox;
     TreeView TemplateTree;
     RadioButton RenderProjectButton;
@@ -269,21 +307,31 @@ public class EntryPoint {
         int buttonWidth = (int)(80 * dpiScale);
         int fileNameWidth = (int)(460 * dpiScale);
 
-        FileNameBox = AddTextControl(dlog, "Base File Name", titleBarHeight + 6, fileNameWidth, 10, defaultBasePath);
+        OutputFolderBox = AddTextControl(dlog, "Output Folder", titleBarHeight + 6, fileNameWidth, 10, defaultOutputFolder);
 
         BrowseButton = new Button();
-        BrowseButton.Left = FileNameBox.Right + 4;
-        BrowseButton.Top = FileNameBox.Top - 2;
+        BrowseButton.Left = OutputFolderBox.Right + 4;
+        BrowseButton.Top = OutputFolderBox.Top - 2;
         BrowseButton.Width = buttonWidth;
         BrowseButton.Height = BrowseButton.Font.Height + 12;
         BrowseButton.Text = "Browse...";
         BrowseButton.Click += new EventHandler(this.HandleBrowseClick);
         dlog.Controls.Add(BrowseButton);
 
+        FileNameBox = AddTextControl(dlog, "File Name (optional)", titleBarHeight + 6, fileNameWidth, BrowseButton.Bottom + 6, "");
+
+        // line up the two text boxes
+        int boxLeft = Math.Max(OutputFolderBox.Left, FileNameBox.Left);
+        int boxRight = OutputFolderBox.Right;
+        OutputFolderBox.Left = boxLeft;
+        OutputFolderBox.Width = boxRight - boxLeft;
+        FileNameBox.Left = boxLeft;
+        FileNameBox.Width = boxRight - boxLeft;
+
         TemplateTree = new TreeView();
         TemplateTree.Left = 10;
         TemplateTree.Width = dlog.Width - 35;
-        TemplateTree.Top = BrowseButton.Bottom + 10;
+        TemplateTree.Top = FileNameBox.Bottom + 10;
         TemplateTree.Height = (int)(300 * dpiScale);
         TemplateTree.CheckBoxes = true;
         TemplateTree.AfterCheck += new TreeViewEventHandler(this.HandleTreeViewCheck);
@@ -307,7 +355,10 @@ public class EntryPoint {
                                               RenderSelectionButton.Right,
                                               buttonTop,
                                               (0 != myVegas.Project.Regions.Count));
-        RenderProjectButton.Checked = true;
+        if (0 != myVegas.Project.Regions.Count)
+            RenderRegionsButton.Checked = true;
+        else
+            RenderProjectButton.Checked = true;
         
        int buttonRightGap = (int)(dpiScale*5);
 
@@ -408,8 +459,7 @@ public class EntryPoint {
         }
         bool projectHasVideo = ProjectHasVideo();
         bool projectHasAudio = ProjectHasAudio();
-        int  projectVideoStreams = !projectHasVideo ? 0 :
-                (Stereo3DOutputMode.Off != myVegas.Project.Video.Stereo3DMode ? 2 : 1);
+        int  projectVideoStreams = projectHasVideo ? 1 : 0;
 
         foreach (Renderer renderer in myVegas.Renderers) {
             try {
@@ -510,22 +560,16 @@ public class EntryPoint {
 
     void HandleBrowseClick(Object sender, EventArgs args)
     {
-        SaveFileDialog saveFileDialog = new SaveFileDialog();
-        saveFileDialog.Filter = "All Files (*.*)|*.*";
-        saveFileDialog.CheckPathExists = true;
-        saveFileDialog.AddExtension = false;
-        if (null != FileNameBox) {
-            String filename = FileNameBox.Text;
-            String initialDir = Path.GetDirectoryName(filename);
-            if (Directory.Exists(initialDir)) {
-                saveFileDialog.InitialDirectory = initialDir;
+        using (FolderBrowserDialog folderDialog = new FolderBrowserDialog())
+        {
+            folderDialog.Description = "Select the output folder";
+            folderDialog.ShowNewFolderButton = true;
+            String current = GetOutputFolder();
+            if (Directory.Exists(current)) {
+                folderDialog.SelectedPath = current;
             }
-            saveFileDialog.DefaultExt = Path.GetExtension(filename);
-            saveFileDialog.FileName = Path.GetFileNameWithoutExtension(filename);
-        }
-        if (System.Windows.Forms.DialogResult.OK == saveFileDialog.ShowDialog()) {
-            if (null != FileNameBox) {
-                FileNameBox.Text = Path.GetFullPath(saveFileDialog.FileName);
+            if (System.Windows.Forms.DialogResult.OK == folderDialog.ShowDialog()) {
+                OutputFolderBox.Text = folderDialog.SelectedPath;
             }
         }
     }
@@ -558,40 +602,32 @@ public class EntryPoint {
         Form dlg = sender as Form;
         if (null == dlg) return;
         if (DialogResult.OK != dlg.DialogResult) return;
-        String outputFilePath = FileNameBox.Text;
-        try {
-            String outputDirectory = Path.GetDirectoryName(outputFilePath);
-            if (!Directory.Exists(outputDirectory)) throw new ApplicationException();
-        } catch {
-            String title = "Invalid Directory";
-            StringBuilder msg = new StringBuilder();
-            msg.Append("The output directory does not exist.\n");
-            msg.Append("Please specify the directory and base file name using the Browse button.");
-            MessageBox.Show(dlg, msg.ToString(), title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+
+        if (!Directory.Exists(GetOutputFolder()))
+        {
+            MessageBox.Show(dlg,
+                            "The output folder does not exist.\nPlease enter an existing folder or use the Browse button.",
+                            "Invalid Folder", MessageBoxButtons.OK, MessageBoxIcon.Error);
             args.Cancel = true;
             return;
         }
-        try {
-            String baseFileName = Path.GetFileName(outputFilePath);
-            if (String.IsNullOrEmpty(baseFileName)) throw new ApplicationException();
-            if (-1 != baseFileName.IndexOfAny(Path.GetInvalidFileNameChars())) throw new ApplicationException();
-        } catch {
-            String title = "Invalid Base File Name";
-            StringBuilder msg = new StringBuilder();
-            msg.Append("The base file name is not a valid file name.\n");
-            msg.Append("Make sure it contains one or more valid file name characters.");
-            MessageBox.Show(dlg, msg.ToString(), title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+
+        // an empty name is allowed
+        if (-1 != FileNameBox.Text.Trim().IndexOfAny(Path.GetInvalidFileNameChars()))
+        {
+            MessageBox.Show(dlg,
+                            "The file name contains invalid characters.\nFix it, or leave it empty to use the region names.",
+                            "Invalid File Name", MessageBoxButtons.OK, MessageBoxIcon.Error);
             args.Cancel = true;
             return;
         }
+
         UpdateSelectedTemplates();
         if (0 == SelectedTemplates.Count)
         {
-            String title = "No Templates Selected";
-            StringBuilder msg = new StringBuilder();
-            msg.Append("No render templates selected.\n");
-            msg.Append("Select one or more render templates from the available formats.");
-            MessageBox.Show(dlg, msg.ToString(), title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(dlg,
+                            "No render templates selected.\nSelect one or more render templates from the available formats.",
+                            "No Templates Selected", MessageBoxButtons.OK, MessageBoxIcon.Error);
             args.Cancel = true;
             return;
         }
